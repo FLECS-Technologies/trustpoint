@@ -160,6 +160,10 @@ Remaining gaps:
    publication covers preparation and transition, but finalizing rollover stops
    publishing the old root. Operators must ensure all SVIDs chaining to it have
    renewed or expired first; deployment guidance should state this.
+4. **CRLs lack the Authority Key Identifier extension.** MIAF requires it, along
+   with version 2, `nextUpdate`, and CRL Number, which Trustpoint CRLs already
+   carry. The CRL endpoint also sends no `ETag` or `Last-Modified` header, which
+   MIAF recommends for verifier polling.
 
 Out of scope for the MIS-only role: Trustpoint does not serve the WFM
 Management Interface, perform WFM SPIFFE-ID recognition, or maintain the WFM
