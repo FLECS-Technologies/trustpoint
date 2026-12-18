@@ -39,6 +39,17 @@ Endpoints per configured domain:
 - `GET https://trustpoint.example.com/.well-known/margo/domain_abc`
 - `GET https://trustpoint.example.com/.well-known/margo/domain_abc/bundle.json`
 
+Besides `trustDomain` and `trustBundleUri`, the discovery document carries:
+
+- `estBaseUri`: `https://<origin>/.well-known/est/<domain>`. Clients append
+  `/simpleenroll`, `/simplereenroll`, or `/cacerts`. Without a profile segment,
+  EST issues under the domain credential profile.
+- `crlUris`: one DER CRL URL, `https://<origin>/crl/<ca-id>.crl?encoding=der`,
+  for each CA that has an active CRL: the domain's issuing CA and the old and
+  new CAs of its active and completed rollovers. The field is omitted while
+  none of these CAs has a CRL. Enable the CRL cycle on each of these CAs and
+  keep the CRL validity at 168 hours (7 days) or less, as MIAF requires.
+
 `TRUSTPOINT_MARGO_DEFAULT_DOMAIN` is optional and selects the domain for
 `GET /.well-known/margo`; unset returns `404`. On a shared origin, provision
 clients with their domain-specific discovery or bundle URL. Clients need

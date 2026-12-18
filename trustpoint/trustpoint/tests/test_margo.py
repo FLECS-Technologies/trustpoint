@@ -28,6 +28,7 @@ from trustpoint.margo_config import (
 ORIGIN = 'https://trustpoint.example.com'
 HOST = 'trustpoint.example.com'
 ROOT = '/.well-known/margo'
+EST_ROOT = '/.well-known/est'
 
 
 def _create_root_ca(name, key_spec):
@@ -66,6 +67,7 @@ def test_discovery_is_domain_scoped_and_root_is_explicit(client, settings, publi
         assert response.json() == {
             'trustDomain': slug,
             'trustBundleUri': f'{ORIGIN}{ROOT}/{slug}/bundle.json',
+            'estBaseUri': f'{ORIGIN}{EST_ROOT}/{slug}',
         }
 
     settings.TRUSTPOINT_MARGO_DEFAULT_DOMAIN = 'domain_xyz'
@@ -127,6 +129,7 @@ def test_domain_names_publish_the_issuing_ca_root_and_follow_rollover(client, se
     assert discovery.json() == {
         'trustDomain': 'factory.example',
         'trustBundleUri': f'{ORIGIN}{ROOT}/factory.example/bundle.json',
+        'estBaseUri': f'{ORIGIN}{EST_ROOT}/factory.example',
     }
     url = f'{ROOT}/factory.example/bundle.json'
     response = client.get(url, secure=True, HTTP_HOST=HOST)
@@ -151,6 +154,58 @@ def test_domain_names_publish_the_issuing_ca_root_and_follow_rollover(client, se
 
     issuing_ca.credential.certificatechainordermodel_set.all().delete()
     assert client.get(url, secure=True, HTTP_HOST=HOST).status_code == 404
+
+
+def test_discovery_lists_issued_crls_and_serves_them_as_der(client, publications):
+    domain, certificate = publications['domain_abc']
+    url = f'{ROOT}/domain_abc'
+    before = client.get(url, secure=True, HTTP_HOST=HOST)
+    assert 'crlUris' not in before.json()
+
+    assert domain.issuing_ca.issue_crl()
+    response = client.get(url, secure=True, HTTP_HOST=HOST, HTTP_IF_NONE_MATCH=before['ETag'])
+    assert response.status_code == 200
+    crl_uri = f'{ORIGIN}/crl/{domain.issuing_ca.pk}.crl?encoding=der'
+    assert response.json()['crlUris'] == [crl_uri]
+    assert 'crlUris' not in client.get(f'{ROOT}/domain_xyz', secure=True, HTTP_HOST=HOST).json()
+
+    crl_response = client.get(crl_uri.removeprefix(ORIGIN), secure=True, HTTP_HOST=HOST)
+    assert crl_response.status_code == 200
+    assert crl_response['Content-Type'] == 'application/pkix-crl'
+    crl = x509.load_der_x509_crl(crl_response.content)
+    assert crl.issuer == certificate.subject
+    assert crl.is_signature_valid(certificate.public_key())
+    assert crl.next_update_utc is not None
+    assert crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number >= 1
+
+
+def test_discovery_keeps_listing_crls_of_rollover_cas(client, publications):
+    domain, _ = publications['domain_abc']
+    old_ca = domain.issuing_ca
+    new_ca, _ = _create_root_ca('domain_abc_next', EcKeySpec(curve=EllipticCurveName.SECP256R1))
+    rollover = CaRolloverModel.objects.create(
+        old_issuing_ca=old_ca,
+        new_issuing_ca=new_ca,
+        state=CaRolloverState.PREPARATION,
+        strategy_type=CaRolloverStrategyType.IMPORT_CA,
+    )
+    old_uri = f'{ORIGIN}/crl/{old_ca.pk}.crl?encoding=der'
+    new_uri = f'{ORIGIN}/crl/{new_ca.pk}.crl?encoding=der'
+
+    def crl_uris():
+        return client.get(f'{ROOT}/domain_abc', secure=True, HTTP_HOST=HOST).json().get('crlUris')
+
+    assert old_ca.issue_crl()
+    assert crl_uris() == [old_uri]
+
+    assert new_ca.issue_crl()
+    assert crl_uris() == [old_uri, new_uri]
+
+    # The old CA no longer issues, but its unexpired certificates still need revocation status.
+    CaRolloverModel.objects.filter(pk=rollover.pk).update(state=CaRolloverState.COMPLETED)
+    domain.issuing_ca = new_ca
+    domain.save()
+    assert crl_uris() == [old_uri, new_uri]
 
 
 def test_publication_requires_https_active_domain_and_configured_origin(client, settings, publications):

@@ -27,6 +27,7 @@ from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from jwt.exceptions import InvalidKeyError
 from trustpoint_core.oid import PublicKeyAlgorithmOid
 
+from pki.models.ca import CaModel
 from pki.models.domain import DomainModel
 from pki.services.ca_rollover import CaRolloverService
 from util.client_address import client_address
@@ -34,8 +35,6 @@ from util.rate_limit import increment_counter_below
 
 if TYPE_CHECKING:
     from django.http import HttpRequest
-
-    from pki.models.ca import CaModel
 
 
 def _published_domain(request: HttpRequest, slug: str) -> DomainModel:
@@ -111,6 +110,22 @@ def _domain_anchors(domain: DomainModel) -> list[x509.Certificate]:
     return list(dict.fromkeys(anchors))
 
 
+def _crl_uris(domain: DomainModel) -> list[str]:
+    """Return DER CRL URLs for the domain CA and its rollover predecessors and successors.
+
+    CAs without an active CRL are left out, so the list never points at a URL that serves no CRL.
+    """
+    ca_ids = [ca.pk for ca in CaRolloverService.get_acceptable_issuer_cas(domain)]
+    published = (
+        CaModel.objects.filter(pk__in=ca_ids, crls__is_active=True)
+        .distinct()
+        .order_by('pk')
+        .values_list('pk', flat=True)
+    )
+    paths = (reverse('crl-download-file', kwargs={'pk': pk}) for pk in published)
+    return [f'{settings.TRUSTPOINT_PUBLIC_ORIGIN}{path}?encoding=der' for path in paths]
+
+
 def _anchor_jwk(certificate: x509.Certificate) -> dict[str, object]:
     _require_ca_signer(certificate)
     public_key = certificate.public_key()
@@ -173,20 +188,23 @@ def _bundle_sequence(domain: DomainModel, digest: str) -> int:
 
 @require_safe
 def discovery(request: HttpRequest, slug: str | None = None) -> HttpResponse:
-    """Return one trust domain and its canonical bundle URL."""
+    """Return one trust domain with its bundle, EST enrollment, and CRL URLs."""
     limited = _rate_limited(request, 'discovery')
     if limited is not None:
         return limited
     slug = slug if slug is not None else settings.TRUSTPOINT_MARGO_DEFAULT_DOMAIN
     domain = _published_domain(request, slug)
     bundle_path = reverse('margo-bundle', kwargs={'slug': slug})
-    return _json_response(
-        request,
-        {
-            'trustDomain': domain.unique_name,
-            'trustBundleUri': f'{settings.TRUSTPOINT_PUBLIC_ORIGIN}{bundle_path}',
-        },
-    )
+    payload: dict[str, object] = {
+        'trustDomain': domain.unique_name,
+        'trustBundleUri': f'{settings.TRUSTPOINT_PUBLIC_ORIGIN}{bundle_path}',
+        'estBaseUri': f'{settings.TRUSTPOINT_PUBLIC_ORIGIN}/.well-known/est/{domain.unique_name}',
+    }
+    # In MIAF, a missing crlUris field means the domain offers no revocation status.
+    crl_uris = _crl_uris(domain)
+    if crl_uris:
+        payload['crlUris'] = crl_uris
+    return _json_response(request, payload)
 
 
 @require_safe
